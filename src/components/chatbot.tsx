@@ -39,9 +39,10 @@ export function Chatbot({ className }: ChatbotProps) {
   const [conversations, setConversations] = React.useState<StoredConversation[]>([])
   const [activeConversationId, setActiveConversationId] = React.useState<string>('')
   const [users, setUsers] = React.useState<User[]>([])
-  const [isLoadingConversations, setIsLoadingConversations] = React.useState(true)
+  const [conversationMentions, setConversationMentions] = React.useState<{[conversationId: string]: number[]}>({})
   
   const [inputValue, setInputValue] = React.useState('')
+  const [isLoadingConversations, setIsLoadingConversations] = React.useState(true)
   
   // Initialize data service when users are loaded
   const dataService = React.useMemo(() => 
@@ -293,7 +294,17 @@ export function Chatbot({ className }: ChatbotProps) {
     // Extract mentioned user IDs from content
     const messageMentions = extractMentionedUserIds(content)
     
-    // Mentions are now handled automatically in conversationDB.addMessageToConversation
+    // Update conversation mentions with new mentions from this message
+    if (messageMentions.length > 0) {
+      setConversationMentions(prev => {
+        const currentMentions = prev[activeConversationId] || []
+        const updatedMentions = [...new Set([...currentMentions, ...messageMentions])] // Remove duplicates
+        return {
+          ...prev,
+          [activeConversationId]: updatedMentions
+        }
+      })
+    }
     
     // Add user message immediately
     const userMessageId = Date.now().toString()
@@ -445,11 +456,23 @@ export function Chatbot({ className }: ChatbotProps) {
     }
   }
 
-  // Get mentioned users for current conversation from stored data
+  // Get mentioned users for current conversation
   const getCurrentConversationMentions = (): User[] => {
-    if (!currentConversation) return []
-    const mentionedUserIds = currentConversation.mentionedUsers || []
+    const mentionedUserIds = conversationMentions[activeConversationId] || []
     return users.filter(user => mentionedUserIds.includes(user.id))
+  }
+
+  // Get all mentioned user IDs from all messages in current conversation
+  const getAllMentionsInConversation = (): number[] => {
+    const allMentions = new Set<number>()
+    
+    messages.forEach(message => {
+      if (message.mentionedUsers) {
+        message.mentionedUsers.forEach(userId => allMentions.add(userId))
+      }
+    })
+    
+    return Array.from(allMentions)
   }
 
   const deleteConversation = async (conversationId: string) => {
