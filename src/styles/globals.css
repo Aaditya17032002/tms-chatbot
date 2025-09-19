@@ -179,6 +179,53 @@ body {
   padding: 0;
 }
 
+/* Simple mention styling for input fields */
+.mention-input {
+  position: relative;
+}
+
+/* Color mentions in textarea - this is a simple approach */
+.mention-input:focus {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Style mentions directly in the input field using CSS */
+.mention-text-styling {
+  background: linear-gradient(transparent, transparent);
+}
+
+/* This is a workaround to style @mentions in plain textarea */
+.mention-text-styling::selection {
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+}
+
+/* Fix scrolling issues in chat containers */
+.chat-container {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.chat-container::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-container::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-container::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border-radius: 3px;
+}
+
+.chat-container::-webkit-scrollbar-thumb:hover {
+  background-color: var(--muted-foreground);
+}
+
 /* Prevent horizontal scrolling in chatbot */
 .prose pre {
   overflow-x: auto;

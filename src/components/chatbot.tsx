@@ -22,6 +22,11 @@ import { WebPreview } from '@/components/ai-elements/web-preview'
 import { Branch } from '@/components/ai-elements/branch'
 import { MessageCircle, Minimize2, Maximize2, X, Plus, Settings } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { User } from '@/lib/database'
+import { initializeUsersData } from '@/lib/sql-client'
+import { createDataService, DataService } from '@/lib/data-service'
+import { conversationDB, StoredConversation, ConversationMessage } from '@/lib/conversation-db'
+import { titleGenerator } from '@/lib/title-generator'
 
 interface ChatbotProps {
   className?: string
@@ -31,23 +36,87 @@ export function Chatbot({ className }: ChatbotProps) {
   const [isOpen, setIsOpen] = React.useState(false)
   const [isMinimized, setIsMinimized] = React.useState(false)
   const [isFullscreen, setIsFullscreen] = React.useState(false)
-  const [conversations, setConversations] = React.useState<Array<{id: string, title: string, messages: Array<{id: string, role: 'user' | 'assistant', content: string}>}>>([{ id: '1', title: 'New Chat', messages: [] }])
-  const [activeConversationId, setActiveConversationId] = React.useState('1')
+  const [conversations, setConversations] = React.useState<StoredConversation[]>([])
+  const [activeConversationId, setActiveConversationId] = React.useState<string>('')
+  const [users, setUsers] = React.useState<User[]>([])
+  const [isLoadingConversations, setIsLoadingConversations] = React.useState(true)
   
   const [inputValue, setInputValue] = React.useState('')
+  
+  // Initialize data service when users are loaded
+  const dataService = React.useMemo(() => 
+    users.length > 0 ? createDataService(users) : null, 
+    [users]
+  )
   
   // Get current conversation messages
   const currentConversation = conversations.find(c => c.id === activeConversationId)
   const messages = currentConversation?.messages || []
   const [status, setStatus] = React.useState<'idle' | 'submitted' | 'streaming' | 'completed'>('idle')
   const [streamingMessageId, setStreamingMessageId] = React.useState<string | null>(null)
+
+  // Initialize users and conversations on component mount
+  React.useEffect(() => {
+    const initializeData = async () => {
+      try {
+        // Load users
+        const userData = await initializeUsersData()
+        setUsers(userData)
+        console.log('Users loaded:', userData.length)
+      } catch (error) {
+        console.error('Failed to load users:', error)
+        
+        // Fallback to mock users for testing
+        const mockUsers: User[] = [
+          { id: 19, name: 'Aditya', surname: 'Jangam', email: 'aditya@example.com', department: 'IT' },
+          { id: 20, name: 'Krunal', surname: 'Vasava', email: 'krunal@example.com', department: 'HR' },
+          { id: 21, name: 'John', surname: 'Doe', email: 'john@example.com', department: 'Finance' }
+        ]
+        setUsers(mockUsers)
+        console.log('Using mock users for testing:', mockUsers.length)
+      }
+
+      try {
+        // Load conversations from IndexedDB
+        const storedConversations = await conversationDB.getAllConversations()
+        
+        if (storedConversations.length > 0) {
+          setConversations(storedConversations)
+          setActiveConversationId(storedConversations[0].id)
+          console.log('Loaded conversations:', storedConversations.length)
+        } else {
+          // Create first conversation
+          const newConversation = await conversationDB.createConversation()
+          setConversations([newConversation])
+          setActiveConversationId(newConversation.id)
+          console.log('Created first conversation')
+        }
+      } catch (error) {
+        console.error('Failed to load conversations:', error)
+        // Create fallback conversation
+        const fallbackConversation = await conversationDB.createConversation()
+        setConversations([fallbackConversation])
+        setActiveConversationId(fallbackConversation.id)
+      } finally {
+        setIsLoadingConversations(false)
+      }
+    }
+
+    initializeData()
+  }, [])
   
-  // Custom streaming function
+  // Custom streaming function - faster speed (2-3 words at a time)
   const streamText = (text: string, messageId: string) => {
-    let index = 0
+    const words = text.split(' ')
+    let wordIndex = 0
+    
     const interval = setInterval(() => {
-      if (index < text.length) {
-        const char = text[index]
+      if (wordIndex < words.length) {
+        // Stream 2-3 words at a time for ChatGPT-like speed
+        const wordsToAdd = Math.min(3, words.length - wordIndex)
+        const currentWords = words.slice(0, wordIndex + wordsToAdd)
+        const currentText = currentWords.join(' ')
+        
         setConversations(prev => 
           prev.map(conv => 
             conv.id === activeConversationId
@@ -55,20 +124,42 @@ export function Chatbot({ className }: ChatbotProps) {
                   ...conv,
                   messages: conv.messages.map(msg => 
                     msg.id === messageId 
-                      ? { ...msg, content: text.substring(0, index + 1) }
+                      ? { ...msg, content: currentText }
                       : msg
                   )
                 }
               : conv
           )
         )
-        index++
+        wordIndex += wordsToAdd
       } else {
         clearInterval(interval)
         setStreamingMessageId(null)
         setStatus('completed')
+        
+        // Save final message content to IndexedDB and potentially update title
+        setTimeout(async () => {
+          try {
+            const conversation = await conversationDB.getConversation(activeConversationId)
+            if (conversation) {
+              const messageIndex = conversation.messages.findIndex(m => m.id === messageId)
+              if (messageIndex !== -1) {
+                conversation.messages[messageIndex].content = text
+                await conversationDB.saveConversation(conversation)
+                console.log('Final message content saved to IndexedDB')
+                
+                // Check if we should generate a new title
+                if (titleGenerator.shouldRegenerateTitle(conversation.title, conversation.messages.length)) {
+                  generateConversationTitle(activeConversationId)
+                }
+              }
+            }
+          } catch (error) {
+            console.error('Failed to save final message content:', error)
+          }
+        }, 100)
       }
-    }, 30) // Adjust speed as needed (30ms per character)
+    }, 100) // 100ms per 2-3 words for natural ChatGPT-like speed
   }
 
   const suggestions = [
@@ -113,6 +204,78 @@ export function Chatbot({ className }: ChatbotProps) {
     submitMessage(suggestion)
   }
 
+  const handleMentionSelect = (userId: number, userName: string) => {
+    console.log('User mentioned:', { userId, userName })
+  }
+
+  // Generate conversation title using LLM
+  const generateConversationTitle = async (conversationId: string) => {
+    try {
+      const conversation = await conversationDB.getConversation(conversationId)
+      if (!conversation || conversation.messages.length < 2) {
+        return
+      }
+
+      console.log('Generating title for conversation:', conversationId)
+      
+      const newTitle = await titleGenerator.generateTitle(
+        conversation.messages.map(msg => ({
+          role: msg.role,
+          content: msg.content
+        }))
+      )
+
+      if (newTitle && newTitle !== conversation.title) {
+        // Update in IndexedDB
+        await conversationDB.updateConversationTitle(conversationId, newTitle)
+        
+        // Update local state
+        setConversations(prev => 
+          prev.map(conv => 
+            conv.id === conversationId 
+              ? { ...conv, title: newTitle }
+              : conv
+          )
+        )
+        
+        console.log('Updated conversation title:', newTitle)
+      }
+    } catch (error) {
+      console.error('Failed to generate conversation title:', error)
+    }
+  }
+
+  // Parse mentions from message content - handle multiple mentions
+  const extractMentionedUserIds = (content: string): number[] => {
+    const userIds: number[] = []
+    
+    // Find all @mentions in the content
+    const mentionRegex = /@([A-Za-z]+(?:\s+[A-Za-z]+)*)/g
+    let match
+    
+    console.log('Extracting mentions from:', content)
+    console.log('Available users:', users.map(u => ({ id: u.id, name: `${u.name} ${u.surname || ''}`.trim() })))
+    
+    while ((match = mentionRegex.exec(content)) !== null) {
+      const mentionedName = match[1].trim()
+      console.log('Found mention:', mentionedName)
+      
+      // Find user by name (case insensitive)
+      const user = users.find(u => {
+        const fullName = `${u.name} ${u.surname || ''}`.trim()
+        return fullName.toLowerCase() === mentionedName.toLowerCase()
+      })
+      
+      if (user && !userIds.includes(user.id)) {
+        console.log('Matched user:', user.id, user.name)
+        userIds.push(user.id)
+      }
+    }
+
+    console.log('Extracted user IDs:', userIds)
+    return userIds
+  }
+
   const submitMessage = async (messageContent: string) => {
     const content = messageContent.trim()
     console.log('Submitting message:', content)
@@ -127,31 +290,85 @@ export function Chatbot({ className }: ChatbotProps) {
     // Clear input box immediately when user submits
     setInputValue('')
     
+    // Extract mentioned user IDs from content
+    const messageMentions = extractMentionedUserIds(content)
+    
+    // Mentions are now handled automatically in conversationDB.addMessageToConversation
+    
     // Add user message immediately
     const userMessageId = Date.now().toString()
-    const userMessage = {
+    const userMessage: ConversationMessage = {
       id: userMessageId,
       role: 'user' as const,
-      content: content
+      content: content,
+      timestamp: Date.now(),
+      mentionedUsers: messageMentions
     }
     
-    setConversations(prev => 
-      prev.map(conv => 
-        conv.id === activeConversationId
-          ? { ...conv, messages: [...conv.messages, userMessage] }
-          : conv
+    // Save to IndexedDB and update state
+    try {
+      await conversationDB.addMessageToConversation(activeConversationId, userMessage)
+      
+      // Update local state
+      setConversations(prev => 
+        prev.map(conv => 
+          conv.id === activeConversationId
+            ? { ...conv, messages: [...conv.messages, userMessage] }
+            : conv
+        )
       )
-    )
+    } catch (error) {
+      console.error('Failed to save user message:', error)
+      // Still update local state even if DB save fails
+      setConversations(prev => 
+        prev.map(conv => 
+          conv.id === activeConversationId
+            ? { ...conv, messages: [...conv.messages, userMessage] }
+            : conv
+        )
+      )
+    }
 
     try {
+      // Process query with intelligent data service
+      let enhancedPrompt = content
+      let processedData = null
+      
+      if (dataService) {
+        console.log('Processing query with data service...')
+        console.log('Users available:', users.length)
+        console.log('Message mentions:', messageMentions)
+        console.log('Content:', content)
+        
+        processedData = await dataService.processQuery(content, messageMentions)
+        enhancedPrompt = processedData.enhancedPrompt
+        
+        console.log('Query processed:', {
+          isDataRequest: processedData.isDataRequest,
+          hasApiData: processedData.hasApiData,
+          analysis: processedData.analysis
+        })
+      } else {
+        console.log('Data service not available - users not loaded yet')
+      }
+
       // Build the complete message history including the new user message
       const currentMessages = currentConversation?.messages || []
       const allMessages = [...currentMessages, userMessage].map(msg => ({
         role: msg.role,
         content: msg.content
       }))
+
+      // Use enhanced prompt for AI
+      const aiMessages = [
+        ...allMessages.slice(0, -1), // All previous messages
+        {
+          role: 'user',
+          content: enhancedPrompt // Use enhanced prompt instead of original
+        }
+      ]
       
-      console.log('Sending to API:', JSON.stringify({ messages: allMessages }, null, 2))
+      console.log('Sending to API:', JSON.stringify({ messages: aiMessages }, null, 2))
       
       // Call your custom API
       const response = await fetch('/api/chat', {
@@ -160,7 +377,7 @@ export function Chatbot({ className }: ChatbotProps) {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          messages: allMessages
+          messages: aiMessages
         }),
       })
 
@@ -169,10 +386,18 @@ export function Chatbot({ className }: ChatbotProps) {
       if (data.success) {
         // Add assistant message and start streaming
         const assistantMessageId = data.messageId
-        const assistantMessage = {
+        const assistantMessage: ConversationMessage = {
           id: assistantMessageId,
           role: 'assistant' as const,
-          content: ''
+          content: '',
+          timestamp: Date.now()
+        }
+        
+        // Save initial empty assistant message to IndexedDB
+        try {
+          await conversationDB.addMessageToConversation(activeConversationId, assistantMessage)
+        } catch (error) {
+          console.error('Failed to save assistant message:', error)
         }
         
         setConversations(prev => 
@@ -185,7 +410,7 @@ export function Chatbot({ className }: ChatbotProps) {
         setStreamingMessageId(assistantMessageId)
         setStatus('streaming')
         
-        // Start streaming the response
+        // Start streaming the response (will save final content when complete)
         streamText(data.message, assistantMessageId)
       } else {
         console.error('API Error:', data)
@@ -209,29 +434,77 @@ export function Chatbot({ className }: ChatbotProps) {
     // Input is now cleared in submitMessage function
   }
 
-  const createNewConversation = () => {
-    const newId = Date.now().toString()
-    const newConversation = {
-      id: newId,
-      title: 'New Chat',
-      messages: []
+  const createNewConversation = async () => {
+    try {
+      const newConversation = await conversationDB.createConversation()
+      setConversations(prev => [newConversation, ...prev])
+      setActiveConversationId(newConversation.id)
+      console.log('Created new conversation:', newConversation.id)
+    } catch (error) {
+      console.error('Failed to create new conversation:', error)
     }
-    setConversations(prev => [...prev, newConversation])
-    setActiveConversationId(newId)
   }
 
-  const deleteConversation = (conversationId: string) => {
+  // Get mentioned users for current conversation from stored data
+  const getCurrentConversationMentions = (): User[] => {
+    if (!currentConversation) return []
+    const mentionedUserIds = currentConversation.mentionedUsers || []
+    return users.filter(user => mentionedUserIds.includes(user.id))
+  }
+
+  const deleteConversation = async (conversationId: string) => {
     if (conversations.length <= 1) return // Keep at least one conversation
     
-    setConversations(prev => prev.filter(c => c.id !== conversationId))
-    
-    if (activeConversationId === conversationId) {
-      const remainingConversations = conversations.filter(c => c.id !== conversationId)
-      setActiveConversationId(remainingConversations[0]?.id || '')
+    try {
+      await conversationDB.deleteConversation(conversationId)
+      setConversations(prev => prev.filter(c => c.id !== conversationId))
+      
+      if (activeConversationId === conversationId) {
+        const remainingConversations = conversations.filter(c => c.id !== conversationId)
+        setActiveConversationId(remainingConversations[0]?.id || '')
+      }
+      
+      console.log('Deleted conversation:', conversationId)
+    } catch (error) {
+      console.error('Failed to delete conversation:', error)
     }
   }
 
   const renderMessageContent = (content: string, role: string) => {
+    // Convert @mentions to styled mentions for display - no background, just text color
+    const renderContentWithMentions = (text: string) => {
+      const mentionRegex = /@([A-Za-z]+(?:\s+[A-Za-z]+)*)/g
+      const parts: React.ReactNode[] = []
+      let lastIndex = 0
+      let match
+
+      while ((match = mentionRegex.exec(text)) !== null) {
+        // Add text before mention
+        if (match.index > lastIndex) {
+          parts.push(text.substring(lastIndex, match.index))
+        }
+
+        // Add styled mention - distinctive color, no background
+        parts.push(
+          <span
+            key={`mention-${match.index}`}
+            className="text-purple-600 dark:text-purple-400 font-semibold"
+          >
+            @{match[1]}
+          </span>
+        )
+
+        lastIndex = match.index + match[0].length
+      }
+
+      // Add remaining text
+      if (lastIndex < text.length) {
+        parts.push(text.substring(lastIndex))
+      }
+
+      return parts.length > 0 ? parts : text
+    }
+
     // For assistant messages, use ReactMarkdown to render markdown
     if (role === 'assistant') {
       return (
@@ -244,21 +517,28 @@ export function Chatbot({ className }: ChatbotProps) {
                 const language = match ? match[1] : ''
                 
                 if (!inline && language) {
+                  const codeContent = String(children).replace(/\n$/, '')
+                  
                   // Check if this should be rendered as an artifact
                   if (language === 'html' || language === 'react' || language === 'jsx') {
+                    const title = language === 'html' && codeContent.includes('chart') 
+                      ? 'Interactive Chart' 
+                      : `${language.toUpperCase()} Component`
+                    
                     return (
                       <Artifact
-                        title={`${language.toUpperCase()} Component`}
+                        title={title}
                         type={language as 'html' | 'react'}
-                        content={String(children).replace(/\n$/, '')}
-                        preview={language === 'html' ? <div dangerouslySetInnerHTML={{ __html: String(children) }} /> : undefined}
+                        content={codeContent}
+                        preview={true} // Always show preview for artifacts
                       />
                     )
                   }
                   
+                  // For regular code blocks (non-artifacts)
                   return (
                     <CodeBlock language={language}>
-                      {String(children).replace(/\n$/, '')}
+                      {codeContent}
                     </CodeBlock>
                   )
                 }
@@ -278,8 +558,8 @@ export function Chatbot({ className }: ChatbotProps) {
       )
     }
     
-    // For user messages, render as simple text
-    return <Response>{content}</Response>
+    // For user messages, render with mention styling
+    return <Response>{renderContentWithMentions(content)}</Response>
   }
 
   const renderMessage = (message: {id: string, role: 'user' | 'assistant', content: string}) => {
@@ -346,7 +626,7 @@ export function Chatbot({ className }: ChatbotProps) {
       {!isMinimized && (
         <CardContent className="flex flex-col p-0" style={{ height: 'calc(600px - 60px)' }}>
           <div className="flex-1 overflow-hidden">
-            <Conversation className="h-full p-4 overflow-y-auto overflow-x-hidden">
+            <Conversation className="h-full p-4 chat-container">
               {messages.length === 0 && (
                 <div className="text-center py-8">
                   <MessageCircle className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
@@ -451,6 +731,8 @@ export function Chatbot({ className }: ChatbotProps) {
                 setInputValue(value)
               }}
               onSubmit={handleCustomSubmit}
+              onMentionSelect={handleMentionSelect}
+              users={users}
               disabled={status === 'submitted' || status === 'streaming'}
               placeholder="Ask me anything..."
             />
@@ -488,7 +770,21 @@ export function Chatbot({ className }: ChatbotProps) {
           {/* Sidebar with conversation history */}
           <div className="w-80 border-r bg-card/50 flex flex-col">
             <div className="p-4 border-b">
-              <h2 className="font-medium text-sm text-muted-foreground">Conversations</h2>
+                     <h2 className="font-medium text-sm text-muted-foreground">Conversations</h2>
+                     {/* Show current conversation mentions */}
+                     {currentConversation?.mentionedUsers && currentConversation.mentionedUsers.length > 0 && (
+                       <div className="mt-2 p-2 bg-muted/30 rounded text-xs">
+                         <div className="font-medium mb-1">Mentioned Users:</div>
+                         {currentConversation.mentionedUsers.map(userId => {
+                           const user = users.find(u => u.id === userId)
+                           return user ? (
+                             <div key={user.id} className="text-purple-600 dark:text-purple-400">
+                               @{user.name} {user.surname || ''}
+                             </div>
+                           ) : null
+                         })}
+                       </div>
+                     )}
             </div>
             <ScrollArea className="flex-1 p-2">
               {conversations.map((conv) => (
@@ -500,14 +796,14 @@ export function Chatbot({ className }: ChatbotProps) {
                   )}
                   onClick={() => setActiveConversationId(conv.id)}
                 >
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium truncate">
-                      {conv.title}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {conv.messages.length} messages
-                    </p>
-                  </div>
+                   <div className="flex-1 min-w-0">
+                     <p className="text-sm font-medium truncate">
+                       {conv.title}
+                     </p>
+                     <p className="text-xs text-muted-foreground">
+                       {conv.messages.length} messages • {new Date(conv.updatedAt).toLocaleDateString()}
+                     </p>
+                   </div>
                   {conversations.length > 1 && (
                     <Button
                       variant="ghost"
@@ -529,7 +825,7 @@ export function Chatbot({ className }: ChatbotProps) {
           {/* Main chat area */}
           <div className="flex-1 flex flex-col">
             <div className="flex-1 overflow-hidden">
-              <Conversation className="h-full p-6 overflow-y-auto overflow-x-hidden max-w-4xl mx-auto">
+               <Conversation className="h-full p-6 chat-container max-w-4xl mx-auto">
                 {messages.length === 0 && (
                   <div className="text-center py-12">
                     <MessageCircle className="h-16 w-16 mx-auto mb-6 text-muted-foreground" />
@@ -597,6 +893,8 @@ export function Chatbot({ className }: ChatbotProps) {
                   value={inputValue}
                   onChange={(value) => setInputValue(value)}
                   onSubmit={handleCustomSubmit}
+                  onMentionSelect={handleMentionSelect}
+                  users={users}
                   disabled={status === 'submitted' || status === 'streaming'}
                   placeholder="Ask me anything..."
                 />
